@@ -1,0 +1,17 @@
+/utils/test results
+/utils/game_filter.enabled
+/utils/youtube_ws.enabled
+/lists/ipset-exclude-user.txt
+/lists/list-general-user.txt
+/lists/list-exclude-user.txt
+
+.vscode/
+/build/
+
+# PopitusZapret local files & secrets
+popitus-keygen-secret.key
+popitus_pro.key
+popitus_strategy.txt
+popitus-app/target/
+PopitusZapret.exe
+PopitusZapret-Windows.zip

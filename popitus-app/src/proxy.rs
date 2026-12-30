@@ -1,0 +1,503 @@
+use crate::license::{ProxyConfig, ProxyScheme};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut std::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut std::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+pub struct ProxyBridge {
+    pub local_port: u16,
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ProxyBridge {
+    /// Start a local unauthenticated HTTP CONNECT proxy on `127.0.0.1:<ephemeral>`
+    /// that forwards traffic through the upstream HTTP or SOCKS5 proxy (with auth).
+    pub fn start(upstream: ProxyConfig) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let local_port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let upstream = Arc::new(upstream);
+
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let up = Arc::clone(&upstream);
+                        thread::spawn(move || {
+                            let _ = handle_client(client, &up);
+                        });
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            local_port,
+            stop_flag,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ProxyBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Apply local proxy to Windows system Internet Settings so browsers pick it up immediately.
+#[cfg(target_os = "windows")]
+pub fn enable_system_proxy(local_port: u16) -> io::Result<()> {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let server = format!("127.0.0.1:{local_port}");
+    let overrides = "localhost;127.*;10.*;192.168.*;<local>";
+
+    run_reg(&["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+    run_reg(&["add", key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &server, "/f"])?;
+    run_reg(&["add", key, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", overrides, "/f"])?;
+
+    refresh_windows_proxy();
+    Ok(())
+}
+
+/// Disable Windows system proxy cleanly when stopping or closing PopitusZapret.
+#[cfg(target_os = "windows")]
+pub fn disable_system_proxy() {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let _ = run_reg(&["add", key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]);
+    refresh_windows_proxy();
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> io::Result<()> {
+    let status = std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Other,
+            "Не удалось обновить настройки системного прокси Windows",
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn refresh_windows_proxy() {
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    unsafe {
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn enable_system_proxy(_local_port: u16) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn disable_system_proxy() {}
+
+/// Test connectivity through the local proxy bridge.
+pub fn test_proxy_connectivity(local_port: u16) -> Result<(), String> {
+    let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{local_port}"))
+        .map_err(|e| format!("Ошибка конфигурации прокси: {e}"))?;
+
+    let agent = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
+        .build();
+
+    match agent.head("https://www.youtube.com/generate_204").call() {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, _)) if code < 500 => Ok(()),
+        Err(e) => Err(format!("Прокси-сервер не отвечает: {e}")),
+    }
+}
+
+fn handle_client(mut client: TcpStream, upstream: &ProxyConfig) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let header_bytes = read_http_headers(&mut client)?;
+    if header_bytes.is_empty() {
+        return Ok(());
+    }
+
+    let header_str = String::from_utf8_lossy(&header_bytes);
+    let mut lines = header_str.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = split_host_port(target, 443)?;
+        let remote = match upstream.scheme {
+            ProxyScheme::Socks5 => connect_via_socks5(upstream, &host, port)?,
+            ProxyScheme::Http => connect_via_http_proxy(upstream, &host, port)?,
+        };
+        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        relay_bidirectional(client, remote);
+    } else {
+        // Plain HTTP request
+        match upstream.scheme {
+            ProxyScheme::Http => {
+                let mut remote = connect_upstream_tcp(upstream)?;
+                let forwarded = inject_proxy_auth(&header_bytes, upstream);
+                remote.write_all(&forwarded)?;
+                relay_bidirectional(client, remote);
+            }
+            ProxyScheme::Socks5 => {
+                let (host, port, path) = parse_http_target(target, &header_str)?;
+                let mut remote = connect_via_socks5(upstream, &host, port)?;
+                let rewritten = rewrite_request_line(&header_bytes, method, &path);
+                remote.write_all(&rewritten)?;
+                relay_bidirectional(client, remote);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn read_http_headers(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 32_768 {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+fn connect_upstream_tcp(upstream: &ProxyConfig) -> io::Result<TcpStream> {
+    let addr = format!("{}:{}", upstream.host, upstream.port);
+    let stream = TcpStream::connect(&addr)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    Ok(stream)
+}
+
+fn basic_auth_header(upstream: &ProxyConfig) -> Option<String> {
+    let user = upstream.username.as_deref()?;
+    let pass = upstream.password.as_deref().unwrap_or("");
+    let encoded = STANDARD.encode(format!("{user}:{pass}"));
+    Some(format!("Proxy-Authorization: Basic {encoded}\r\n"))
+}
+
+fn connect_via_http_proxy(
+    upstream: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+) -> io::Result<TcpStream> {
+    let mut remote = connect_upstream_tcp(upstream)?;
+    let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+    );
+    if let Some(auth) = basic_auth_header(upstream) {
+        req.push_str(&auth);
+    }
+    req.push_str("\r\n");
+    remote.write_all(req.as_bytes())?;
+
+    let resp = read_http_headers(&mut remote)?;
+    let first_line = String::from_utf8_lossy(&resp)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if !first_line.contains(" 200") {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("HTTP proxy rejected CONNECT: {first_line}"),
+        ));
+    }
+    Ok(remote)
+}
+
+fn connect_via_socks5(
+    upstream: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+) -> io::Result<TcpStream> {
+    let mut remote = connect_upstream_tcp(upstream)?;
+    let has_auth = upstream.username.is_some();
+
+    // 1. Greeting
+    if has_auth {
+        remote.write_all(&[0x05, 0x02, 0x00, 0x02])?;
+    } else {
+        remote.write_all(&[0x05, 0x01, 0x00])?;
+    }
+
+    let mut greeting_resp = [0u8; 2];
+    remote.read_exact(&mut greeting_resp)?;
+    if greeting_resp[0] != 0x05 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid SOCKS5 version",
+        ));
+    }
+
+    // 2. Optional RFC 1929 username/password auth
+    match greeting_resp[1] {
+        0x00 => {}
+        0x02 => {
+            let user = upstream.username.as_deref().unwrap_or("").as_bytes();
+            let pass = upstream.password.as_deref().unwrap_or("").as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SOCKS5 credentials too long",
+                ));
+            }
+            let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
+            auth_req.push(0x01);
+            auth_req.push(user.len() as u8);
+            auth_req.extend_from_slice(user);
+            auth_req.push(pass.len() as u8);
+            auth_req.extend_from_slice(pass);
+            remote.write_all(&auth_req)?;
+
+            let mut auth_resp = [0u8; 2];
+            remote.read_exact(&mut auth_resp)?;
+            if auth_resp[1] != 0x00 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS5 authentication failed",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 no acceptable auth method",
+            ));
+        }
+    }
+
+    // 3. CONNECT request using domain name (ATYP = 0x03) so DNS resolves remotely
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target hostname too long",
+        ));
+    }
+    let mut connect_req = Vec::with_capacity(7 + host_bytes.len());
+    connect_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    connect_req.extend_from_slice(host_bytes);
+    connect_req.extend_from_slice(&target_port.to_be_bytes());
+    remote.write_all(&connect_req)?;
+
+    let mut resp_head = [0u8; 4];
+    remote.read_exact(&mut resp_head)?;
+    if resp_head[0] != 0x05 || resp_head[1] != 0x00 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("SOCKS5 connect failed (code {})", resp_head[1]),
+        ));
+    }
+
+    // Consume bound address + port
+    match resp_head[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            remote.read_exact(&mut skip)?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            remote.read_exact(&mut len)?;
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            remote.read_exact(&mut skip)?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            remote.read_exact(&mut skip)?;
+        }
+        _ => {}
+    }
+
+    Ok(remote)
+}
+
+fn relay_bidirectional(client: TcpStream, remote: TcpStream) {
+    let _ = client.set_read_timeout(None);
+    let _ = client.set_write_timeout(None);
+    let _ = remote.set_read_timeout(None);
+    let _ = remote.set_write_timeout(None);
+
+    let (Ok(mut c_read), Ok(mut c_write)) = (client.try_clone(), client.try_clone()) else {
+        return;
+    };
+    let (Ok(mut r_read), Ok(mut r_write)) = (remote.try_clone(), remote.try_clone()) else {
+        return;
+    };
+
+    let t1 = thread::spawn(move || {
+        let _ = io::copy(&mut c_read, &mut r_write);
+        let _ = r_write.shutdown(std::net::Shutdown::Write);
+    });
+    let t2 = thread::spawn(move || {
+        let _ = io::copy(&mut r_read, &mut c_write);
+        let _ = c_write.shutdown(std::net::Shutdown::Write);
+    });
+
+    let _ = t1.join();
+    let _ = t2.join();
+}
+
+fn split_host_port(target: &str, default_port: u16) -> io::Result<(String, u16)> {
+    if let Some((h, p)) = target.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid port"))?;
+        Ok((h.trim_matches(['[', ']']).to_string(), port))
+    } else {
+        Ok((target.to_string(), default_port))
+    }
+}
+
+fn parse_http_target(target: &str, headers: &str) -> io::Result<(String, u16, String)> {
+    if let Some(rest) = target.strip_prefix("http://") {
+        let (host_port, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = split_host_port(host_port, 80)?;
+        return Ok((host, port, path.to_string()));
+    }
+    for line in headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("host") {
+                let (host, port) = split_host_port(v.trim(), 80)?;
+                return Ok((host, port, target.to_string()));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Missing Host header",
+    ))
+}
+
+fn inject_proxy_auth(raw: &[u8], upstream: &ProxyConfig) -> Vec<u8> {
+    let Some(auth) = basic_auth_header(upstream) else {
+        return raw.to_vec();
+    };
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let mut out = Vec::with_capacity(raw.len() + auth.len());
+        out.extend_from_slice(&raw[..pos + 2]);
+        out.extend_from_slice(auth.as_bytes());
+        out.extend_from_slice(&raw[pos + 2..]);
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+fn rewrite_request_line(raw: &[u8], method: &str, new_path: &str) -> Vec<u8> {
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") {
+        let new_line = format!("{method} {new_path} HTTP/1.1\r\n");
+        let mut out = Vec::with_capacity(new_line.len() + raw.len() - pos - 2);
+        out.extend_from_slice(new_line.as_bytes());
+        out.extend_from_slice(&raw[pos + 2..]);
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::license;
+
+    #[test]
+    #[ignore]
+    fn live_proxy_bridge_end_to_end() {
+        let key = std::env::var("TEST_POPITUS_KEY").expect("Set TEST_POPITUS_KEY");
+        let payload = license::verify_key(&key).expect("Key verification failed");
+        let mut bridge = ProxyBridge::start(payload.proxy).expect("Failed to start ProxyBridge");
+
+        let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{}", bridge.local_port)).unwrap();
+        let agent = ureq::AgentBuilder::new()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(10))
+            .build();
+
+        let yt = agent.head("https://www.youtube.com/generate_204").call();
+        assert!(yt.is_ok(), "YouTube via ProxyBridge failed: {yt:?}");
+
+        let gpt = agent.head("https://chatgpt.com").call();
+        let gpt_ok = match &gpt {
+            Ok(r) => r.status() < 500,
+            Err(ureq::Error::Status(code, _)) => *code < 500,
+            Err(_) => false,
+        };
+        assert!(gpt_ok, "ChatGPT via ProxyBridge failed: {gpt:?}");
+
+        bridge.stop();
+    }
+}
