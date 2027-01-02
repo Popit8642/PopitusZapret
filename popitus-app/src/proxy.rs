@@ -150,22 +150,53 @@ pub fn enable_system_proxy(_local_port: u16) -> io::Result<()> {
 #[cfg(not(target_os = "windows"))]
 pub fn disable_system_proxy() {}
 
-/// Test connectivity through the local proxy bridge.
-pub fn test_proxy_connectivity(local_port: u16) -> Result<(), String> {
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyCheck {
+    pub chatgpt: bool,
+    pub youtube: bool,
+}
+
+fn probe(agent: &ureq::Agent, url: &str) -> bool {
+    for _ in 0..2 {
+        match agent.head(url).call() {
+            Ok(_) => return true,
+            // Any HTTP answer (even 403 from Cloudflare) means the tunnel works
+            Err(ureq::Error::Status(code, _)) if code < 500 => return true,
+            Err(_) => thread::sleep(Duration::from_millis(300)),
+        }
+    }
+    false
+}
+
+/// Test connectivity through the local proxy bridge (ChatGPT and YouTube separately).
+pub fn test_proxy_connectivity(local_port: u16) -> Result<ProxyCheck, String> {
     let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{local_port}"))
         .map_err(|e| format!("Ошибка конфигурации прокси: {e}"))?;
 
     let agent = ureq::AgentBuilder::new()
         .proxy(proxy)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout_read(Duration::from_secs(4))
-        .timeout(Duration::from_secs(6))
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8))
         .build();
 
-    match agent.head("https://www.youtube.com/generate_204").call() {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(code, _)) if code < 500 => Ok(()),
-        Err(e) => Err(format!("Прокси-сервер не отвечает: {e}")),
+    let check = ProxyCheck {
+        chatgpt: probe(&agent, "https://chatgpt.com/"),
+        youtube: probe(&agent, "https://www.youtube.com/generate_204"),
+    };
+
+    if check.chatgpt || check.youtube {
+        return Ok(check);
+    }
+
+    // Neither worked — find out whether the proxy server itself is reachable
+    let addr_ok = probe(&agent, "https://www.cloudflare.com/cdn-cgi/trace");
+    if addr_ok {
+        Err("Прокси работает, но YouTube и ChatGPT через него не открываются. Напишите @Pop_it016."
+            .to_string())
+    } else {
+        Err("Не удалось подключиться к прокси-серверу. Проверьте интернет и нажмите «Повторить». Если не помогло — напишите @Pop_it016."
+            .to_string())
     }
 }
 
@@ -192,7 +223,7 @@ fn handle_client(mut client: TcpStream, upstream: &ProxyConfig) -> io::Result<()
             ProxyScheme::Http => connect_via_http_proxy(upstream, &host, port)?,
         };
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        relay_bidirectional(client, remote);
+        relay_tunnel_with_tls_split(client, remote, &host);
     } else {
         // Plain HTTP request
         match upstream.scheme {
@@ -382,6 +413,109 @@ fn connect_via_socks5(
     Ok(remote)
 }
 
+/// Relay a CONNECT tunnel; the first TLS ClientHello is fragmented so that
+/// provider DPI cannot read the site name (SNI) in the unencrypted SOCKS5 stream.
+fn relay_tunnel_with_tls_split(client: TcpStream, remote: TcpStream, host: &str) {
+    let _ = client.set_read_timeout(None);
+    let _ = client.set_write_timeout(None);
+    let _ = remote.set_read_timeout(None);
+    let _ = remote.set_write_timeout(None);
+    let _ = remote.set_nodelay(true);
+
+    let (Ok(mut c_read), Ok(mut c_write)) = (client.try_clone(), client.try_clone()) else {
+        return;
+    };
+    let (Ok(mut r_read), Ok(mut r_write)) = (remote.try_clone(), remote.try_clone()) else {
+        return;
+    };
+    let host = host.to_string();
+
+    let t1 = thread::spawn(move || {
+        if let Ok(first) = read_first_tls_record(&mut c_read) {
+            if first.is_empty() {
+                let _ = r_write.shutdown(std::net::Shutdown::Write);
+                return;
+            }
+            for piece in fragment_tls_client_hello(&first, Some(&host)) {
+                if r_write.write_all(&piece).is_err() {
+                    return;
+                }
+                let _ = r_write.flush();
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let _ = io::copy(&mut c_read, &mut r_write);
+        let _ = r_write.shutdown(std::net::Shutdown::Write);
+    });
+    let t2 = thread::spawn(move || {
+        let _ = io::copy(&mut r_read, &mut c_write);
+        let _ = c_write.shutdown(std::net::Shutdown::Write);
+    });
+
+    let _ = t1.join();
+    let _ = t2.join();
+}
+
+/// Read the client's first chunk; if it is a TLS record, keep reading until the whole record arrives.
+fn read_first_tls_record(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = stream.read(&mut buf)?;
+    buf.truncate(n);
+    if n >= 5 && buf[0] == 0x16 {
+        let need = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        let mut chunk = [0u8; 4096];
+        while buf.len() < need && buf.len() < 64 * 1024 {
+            let m = stream.read(&mut chunk)?;
+            if m == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..m]);
+        }
+    }
+    Ok(buf)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Split a TLS ClientHello into two TLS records (cut in the middle of the SNI hostname)
+/// and send the first record header in a separate TCP segment. Non-TLS data is returned as is.
+pub fn fragment_tls_client_hello(data: &[u8], host: Option<&str>) -> Vec<Vec<u8>> {
+    if data.len() < 6 || data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
+        return vec![data.to_vec()];
+    }
+    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    if rec_len < 2 || data.len() < 5 + rec_len {
+        return vec![data.to_vec()];
+    }
+
+    let payload = &data[5..5 + rec_len];
+    let rest = &data[5 + rec_len..];
+
+    let split = host
+        .and_then(|h| find_subslice(payload, h.as_bytes()).map(|i| i + (h.len() / 2).max(1)))
+        .filter(|&s| s > 0 && s < payload.len())
+        .unwrap_or(payload.len() / 2);
+
+    let make_record = |part: &[u8]| -> Vec<u8> {
+        let mut r = Vec::with_capacity(5 + part.len());
+        r.extend_from_slice(&[0x16, data[1], data[2]]);
+        r.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        r.extend_from_slice(part);
+        r
+    };
+
+    let rec1 = make_record(&payload[..split]);
+    let mut rec2 = make_record(&payload[split..]);
+    rec2.extend_from_slice(rest);
+
+    vec![rec1[..3].to_vec(), rec1[3..].to_vec(), rec2]
+}
+
 fn relay_bidirectional(client: TcpStream, remote: TcpStream) {
     let _ = client.set_read_timeout(None);
     let _ = client.set_write_timeout(None);
@@ -473,6 +607,37 @@ fn rewrite_request_line(raw: &[u8], method: &str, new_path: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::license;
+
+    #[test]
+    fn tls_fragmentation_preserves_handshake() {
+        let host = "www.youtube.com";
+        let mut body = vec![0x01, 0x00, 0x00, 0x40];
+        body.extend_from_slice(&[0xAA; 20]);
+        body.extend_from_slice(host.as_bytes());
+        body.extend_from_slice(&[0xBB; 20]);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&body);
+        rec.extend_from_slice(b"tail");
+
+        let pieces = fragment_tls_client_hello(&rec, Some(host));
+        assert_eq!(pieces.len(), 3);
+        let joined: Vec<u8> = pieces.concat();
+
+        // Reassemble TLS record payloads and verify the handshake bytes are intact
+        let mut payload = Vec::new();
+        let mut i = 0;
+        while i + 5 <= joined.len() && joined[i] == 0x16 {
+            let len = u16::from_be_bytes([joined[i + 3], joined[i + 4]]) as usize;
+            payload.extend_from_slice(&joined[i + 5..i + 5 + len]);
+            i += 5 + len;
+        }
+        assert_eq!(payload, body);
+        assert_eq!(&joined[i..], b"tail");
+        // Hostname must not appear whole in any single record
+        assert!(find_subslice(&pieces[1], host.as_bytes()).is_none());
+        assert!(find_subslice(&pieces[2], host.as_bytes()).is_none());
+    }
 
     #[test]
     #[ignore]

@@ -68,6 +68,7 @@ enum ConnectionState {
     ConnectedPro {
         local_port: u16,
         connected_at: Instant,
+        check: proxy::ProxyCheck,
     },
     Error(String),
 }
@@ -371,18 +372,21 @@ impl PopitusApp {
                 return;
             }
 
-            if let Err(err) = proxy::test_proxy_connectivity(local_port) {
-                if let Ok(mut guard) = proxy_slot.lock() {
-                    *guard = None;
-                }
-                if !cancel.load(Ordering::Relaxed) {
-                    if let Ok(mut st) = state.lock() {
-                        *st = ConnectionState::Error(err);
+            let check = match proxy::test_proxy_connectivity(local_port) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Ok(mut guard) = proxy_slot.lock() {
+                        *guard = None;
                     }
+                    if !cancel.load(Ordering::Relaxed) {
+                        if let Ok(mut st) = state.lock() {
+                            *st = ConnectionState::Error(err);
+                        }
+                    }
+                    ctx.request_repaint();
+                    return;
                 }
-                ctx.request_repaint();
-                return;
-            }
+            };
 
             if cancel.load(Ordering::Relaxed) {
                 if let Ok(mut guard) = proxy_slot.lock() {
@@ -412,6 +416,7 @@ impl PopitusApp {
                 *st = ConnectionState::ConnectedPro {
                     local_port,
                     connected_at: Instant::now(),
+                    check,
                 };
             }
             ctx.request_repaint();
@@ -1104,13 +1109,28 @@ impl PopitusApp {
                                 self.start_free_bypass(ctx.clone(), Some(strategy_name.clone()));
                             }
                         }
-                        ConnectionState::ConnectedPro { local_port, .. } => {
+                        ConnectionState::ConnectedPro {
+                            local_port, check, ..
+                        } => {
+                            let title = match (check.chatgpt, check.youtube) {
+                                (true, true) => "Прокси Pro активен • YouTube + ChatGPT",
+                                (true, false) => "Прокси Pro активен • ChatGPT доступен",
+                                _ => "Прокси Pro активен • YouTube доступен",
+                            };
                             ui.label(
-                                RichText::new("Прокси Pro активен • YouTube + ChatGPT")
+                                RichText::new(title)
                                     .size(15.0)
                                     .strong()
                                     .color(ACCENT_GREEN_BRIGHT),
                             );
+                            if !check.youtube {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("YouTube через прокси не ответил — для YouTube используйте Бесплатный режим.")
+                                        .size(12.0)
+                                        .color(ACCENT_AMBER_BRIGHT),
+                                );
+                            }
                             ui.add_space(4.0);
                             #[cfg(target_os = "windows")]
                             ui.label(
@@ -1216,9 +1236,9 @@ impl PopitusApp {
                     ui.set_max_width(card_width - 28.0);
                     ui.horizontal(|ui| {
                         let tip = if is_pro {
-                            "Прокси Pro открывает YouTube, ChatGPT и другие сервисы."
+                            "Pro: YouTube, ChatGPT и другие сервисы."
                         } else {
-                            "Совет: для стабильной работы включите Secure DNS."
+                            "Совет: включите Secure DNS."
                         };
                         ui.label(RichText::new(tip).size(11.5).color(TEXT_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
