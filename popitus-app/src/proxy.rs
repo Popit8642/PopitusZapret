@@ -47,6 +47,9 @@ impl ProxyBridge {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((client, _)) => {
+                        // Crucial on Windows (Winsock2): accepted sockets inherit
+                        // non-blocking mode from the listening socket!
+                        let _ = client.set_nonblocking(false);
                         let up = Arc::clone(&upstream);
                         thread::spawn(move || {
                             let _ = handle_client(client, &up);
@@ -201,6 +204,8 @@ pub fn test_proxy_connectivity(local_port: u16) -> Result<ProxyCheck, String> {
 }
 
 fn handle_client(mut client: TcpStream, upstream: &ProxyConfig) -> io::Result<()> {
+    let _ = client.set_nonblocking(false);
+    let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -219,8 +224,15 @@ fn handle_client(mut client: TcpStream, upstream: &ProxyConfig) -> io::Result<()
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443)?;
         let remote = match upstream.scheme {
-            ProxyScheme::Socks5 => connect_via_socks5(upstream, &host, port)?,
-            ProxyScheme::Http => connect_via_http_proxy(upstream, &host, port)?,
+            ProxyScheme::Socks5 => connect_via_socks5(upstream, &host, port),
+            ProxyScheme::Http => connect_via_http_proxy(upstream, &host, port),
+        };
+        let remote = match remote {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                return Err(e);
+            }
         };
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         relay_tunnel_with_tls_split(client, remote, &host);
@@ -482,38 +494,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Split a TLS ClientHello into two TLS records (cut in the middle of the SNI hostname)
-/// and send the first record header in a separate TCP segment. Non-TLS data is returned as is.
+/// Split the initial TLS ClientHello across two TCP segments (right inside the SNI hostname)
+/// without modifying any TLS bytes. Works cleanly with all browsers and TLS servers while
+/// breaking naive SNI inspection.
 pub fn fragment_tls_client_hello(data: &[u8], host: Option<&str>) -> Vec<Vec<u8>> {
     if data.len() < 6 || data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
         return vec![data.to_vec()];
     }
-    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if rec_len < 2 || data.len() < 5 + rec_len {
-        return vec![data.to_vec()];
-    }
-
-    let payload = &data[5..5 + rec_len];
-    let rest = &data[5 + rec_len..];
 
     let split = host
-        .and_then(|h| find_subslice(payload, h.as_bytes()).map(|i| i + (h.len() / 2).max(1)))
-        .filter(|&s| s > 0 && s < payload.len())
-        .unwrap_or(payload.len() / 2);
+        .and_then(|h| find_subslice(data, h.as_bytes()).map(|i| i + (h.len() / 2).max(1)))
+        .filter(|&s| s > 5 && s < data.len())
+        .unwrap_or(data.len() / 2);
 
-    let make_record = |part: &[u8]| -> Vec<u8> {
-        let mut r = Vec::with_capacity(5 + part.len());
-        r.extend_from_slice(&[0x16, data[1], data[2]]);
-        r.extend_from_slice(&(part.len() as u16).to_be_bytes());
-        r.extend_from_slice(part);
-        r
-    };
-
-    let rec1 = make_record(&payload[..split]);
-    let mut rec2 = make_record(&payload[split..]);
-    rec2.extend_from_slice(rest);
-
-    vec![rec1[..3].to_vec(), rec1[3..].to_vec(), rec2]
+    vec![data[..split].to_vec(), data[split..].to_vec()]
 }
 
 fn relay_bidirectional(client: TcpStream, remote: TcpStream) {
@@ -621,22 +615,11 @@ mod tests {
         rec.extend_from_slice(b"tail");
 
         let pieces = fragment_tls_client_hello(&rec, Some(host));
-        assert_eq!(pieces.len(), 3);
-        let joined: Vec<u8> = pieces.concat();
-
-        // Reassemble TLS record payloads and verify the handshake bytes are intact
-        let mut payload = Vec::new();
-        let mut i = 0;
-        while i + 5 <= joined.len() && joined[i] == 0x16 {
-            let len = u16::from_be_bytes([joined[i + 3], joined[i + 4]]) as usize;
-            payload.extend_from_slice(&joined[i + 5..i + 5 + len]);
-            i += 5 + len;
-        }
-        assert_eq!(payload, body);
-        assert_eq!(&joined[i..], b"tail");
-        // Hostname must not appear whole in any single record
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces.concat(), rec);
+        // Hostname must not appear whole in either TCP segment
+        assert!(find_subslice(&pieces[0], host.as_bytes()).is_none());
         assert!(find_subslice(&pieces[1], host.as_bytes()).is_none());
-        assert!(find_subslice(&pieces[2], host.as_bytes()).is_none());
     }
 
     #[test]
